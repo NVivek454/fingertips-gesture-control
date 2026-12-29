@@ -24,6 +24,7 @@ Controls:
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes as wintypes
 import math
 import os
 import subprocess
@@ -66,11 +67,13 @@ ONE_EURO_MIN_CUTOFF = 1.3   # Lower = smoother when still (1.0 .. 2.5)
 ONE_EURO_BETA = 0.018       # Higher = less lag on fast hand sweeps (0.005 .. 0.05)
 DEADZONE_PX = 2.5           # Ignore micro-jitter smaller than this many pixels
 
-# Index + Thumb pinch thresholds (2D distance normalized to hand size)
-PINCH_THRESHOLD = 0.29          # Comfortable thumb-to-index pad touch threshold
-PINCH_RELEASE_THRESHOLD = 0.38  # Hysteresis: release above this to prevent flicker
+# Index + Thumb pinch thresholds (2D distance normalized to hand size + 3D z-depth check)
+PINCH_THRESHOLD = 0.26          # Tight pad-to-pad touch (prevents perspective false clicks)
+PINCH_RELEASE_THRESHOLD = 0.36  # Hysteresis: release above this to prevent flicker
+PINCH_MIN_FRAMES = 2            # Require 2+ consecutive frames to eliminate 1-frame glitch clicks
+PINCH_MAX_Z_DIFF = 0.09         # Max depth difference between thumb & finger to count as touching
 DRAG_HOLD_TIME = 0.48           # Seconds held before pinch becomes click-and-drag
-DOUBLE_TAP_WINDOW = 0.60        # Max seconds between two touches for Left click
+DOUBLE_TAP_WINDOW = 0.68        # Max seconds between two touches for Left click
 
 # "Tata" wave to close tab / app
 TATA_WAVE_WINDOW = 1.00         # Seconds to complete a wave
@@ -84,7 +87,8 @@ OPEN_APP_COOLDOWN = 0.70        # Cooldown for Middle + Thumb double-click
 PAUSE_HOLD_TIME = 0.42          # Hold closed fist briefly to toggle pause
 PAUSE_TOGGLE_COOLDOWN = 1.00
 QUIT_HOLD_TIME = 1.00           # Hold Thumb + Pinky (Shaka sign) for 1.0s to stop & quit app
-LAUNCHER_HOLD_TIME = 0.45       # Hold gesture ~0.45s to open app/site or trigger shortcut
+LAUNCHER_HOLD_TIME = 0.35       # Hold gesture ~0.35s steadily to open app/site or trigger shortcut
+LAUNCHER_GRACE_TIME = 0.18      # Ignore 1-2 frames of flicker while holding a shortcut
 LAUNCHER_COOLDOWN = 2.50        # Prevent opening multiple tabs/windows from one gesture
 YOUTUBE_URL = "https://www.youtube.com"
 MOVIERULZ_URL = "https://www.google.com/search?q=movierulz"
@@ -105,23 +109,23 @@ PREVIEW_SCALE = 0.85            # Scale preview window size (e.g. 0.75 for small
 # Two-hand, rotation & directional control thresholds
 TWO_HAND_LOCK_HOLD = 0.85       # Hold both fists together for 0.85s to Lock Screen
 TWO_HAND_ZOOM_STEP = 0.060      # Palm distance change to trigger Ctrl++ / Ctrl+- zoom
-HAND_ROTATION_DEG = 22.0        # Natural hand tilt (left/right) for Volume Down/Up
-ROTATION_HOLD_TIME = 0.25       # Hold tilt briefly before volume step
-ROTATION_COOLDOWN = 0.30
-SWIPE_X_THRESHOLD = 0.105       # Deliberate horizontal 2-finger flick for Back / Forward
-SWIPE_COOLDOWN = 0.90
-COPY_PASTE_COOLDOWN = 0.65
+HAND_ROTATION_DEG = 26.0        # Natural hand tilt (left/right) for Volume Down/Up
+ROTATION_HOLD_TIME = 0.22       # Hold tilt briefly before volume step
+ROTATION_COOLDOWN = 0.28
+SWIPE_X_THRESHOLD = 0.180       # Wide flat horizontal 2-finger flick for Back / Forward
+SWIPE_COOLDOWN = 0.95
+COPY_PASTE_COOLDOWN = 0.70
 
-# MediaPipe detection confidence (0.50 is much more forgiving in normal/low room light)
-MIN_DETECTION_CONFIDENCE = 0.50
-MIN_TRACKING_CONFIDENCE = 0.50
+# MediaPipe detection confidence (0.25 detects hands reliably in varied lighting & poses)
+MIN_DETECTION_CONFIDENCE = 0.25
+MIN_TRACKING_CONFIDENCE = 0.25
 
 # ==============================================================================
 
 
-# PyAutoGUI setup: remove default 100ms pause so cursor moves at full webcam FPS
+# PyAutoGUI setup: remove default 100ms pause; corner safety is handled by map_to_screen()
 pyautogui.PAUSE = 0
-pyautogui.FAILSAFE = True
+pyautogui.FAILSAFE = False
 
 
 HAND_CONNECTIONS = [
@@ -172,9 +176,11 @@ class HandTracker:
 
             model_path = self._ensure_model_file()
             base_options = mp_python.BaseOptions(model_asset_path=str(model_path))
+            # IMAGE mode runs full-frame palm detection every frame so tracking never gets stuck
+            # on a stale/clipped ROI crop when the hand moves fast or changes pose.
             options = mp_vision.HandLandmarkerOptions(
                 base_options=base_options,
-                running_mode=mp_vision.RunningMode.VIDEO,
+                running_mode=mp_vision.RunningMode.IMAGE,
                 num_hands=2,
                 min_hand_detection_confidence=min_detection,
                 min_hand_presence_confidence=min_tracking,
@@ -182,7 +188,6 @@ class HandTracker:
             )
             self._landmarker = mp_vision.HandLandmarker.create_from_options(options)
             self._hands = None
-            self._last_timestamp_ms = 0
 
     @staticmethod
     def _ensure_model_file() -> Path:
@@ -199,29 +204,28 @@ class HandTracker:
         return model_path
 
     def detect_all(self, rgb_frame) -> list[list[LandmarkPoint]]:
-        """Return list of 21-landmark hands (up to 2 hands)."""
+        """Return list of 21-landmark hands (up to 2 hands), largest/closest first."""
         if self._use_solutions:
             results = self._hands.process(rgb_frame)
             if not results.multi_hand_landmarks:
                 return []
-            return [
+            hands = [
                 [LandmarkPoint(p.x, p.y, p.z) for p in hand.landmark]
                 for hand in results.multi_hand_landmarks
             ]
+        else:
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+            results = self._landmarker.detect(mp_image)
+            if not results.hand_landmarks:
+                return []
+            hands = [
+                [LandmarkPoint(p.x, p.y, p.z) for p in hand]
+                for hand in results.hand_landmarks
+            ]
 
-        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-        timestamp_ms = int(time.monotonic() * 1000)
-        if timestamp_ms <= self._last_timestamp_ms:
-            timestamp_ms = self._last_timestamp_ms + 1
-        self._last_timestamp_ms = timestamp_ms
-
-        results = self._landmarker.detect_for_video(mp_image, timestamp_ms)
-        if not results.hand_landmarks:
-            return []
-        return [
-            [LandmarkPoint(p.x, p.y, p.z) for p in hand]
-            for hand in results.hand_landmarks
-        ]
+        if len(hands) > 1:
+            hands.sort(key=lambda h: distance_2d(h[0], h[9]), reverse=True)
+        return hands
 
     def detect(self, rgb_frame) -> Optional[list[LandmarkPoint]]:
         """Return 21 normalized landmarks for the primary hand, or None."""
@@ -235,42 +239,76 @@ class HandTracker:
             self._landmarker.close()
 
 
+FRAME_ASPECT = FRAME_WIDTH / max(1, FRAME_HEIGHT)
+
+
 def distance_2d(a: LandmarkPoint, b: LandmarkPoint) -> float:
-    return math.hypot(a.x - b.x, a.y - b.y)
+    return math.hypot((a.x - b.x) * FRAME_ASPECT, a.y - b.y)
 
 
 def distance_3d(a: LandmarkPoint, b: LandmarkPoint) -> float:
-    return math.sqrt((a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2)
+    return math.sqrt(((a.x - b.x) * FRAME_ASPECT) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2)
 
 
 def clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
-def is_finger_extended(landmarks: list[LandmarkPoint], tip_idx: int, pip_idx: int) -> bool:
+def is_finger_extended(
+    landmarks: list[LandmarkPoint],
+    tip_idx: int,
+    pip_idx: int,
+    allow_forward: bool = False,
+) -> bool:
     """
-    3D joint-angle + wrist-distance finger extension detector.
-    Works accurately even when fingers tilt toward or away from the webcam.
+    Aspect-corrected finger extension detector.
+    Supports normal upright/tilted poses and (when allow_forward=True) pointing directly toward the camera.
     """
     mcp_idx = pip_idx - 1
+    wrist = landmarks[0]
     mcp = landmarks[mcp_idx]
     pip = landmarks[pip_idx]
     tip = landmarks[tip_idx]
 
-    v1x, v1y, v1z = pip.x - mcp.x, pip.y - mcp.y, pip.z - mcp.z
-    v2x, v2y, v2z = tip.x - pip.x, tip.y - pip.y, tip.z - pip.z
-    len1 = math.sqrt(v1x * v1x + v1y * v1y + v1z * v1z)
-    len2 = math.sqrt(v2x * v2x + v2y * v2y + v2z * v2z)
+    # Forward-pointing support (e.g. index finger pointing straight at screen/webcam)
+    if allow_forward and tip.z < mcp.z - 0.035:
+        d3_tip = distance_3d(wrist, tip)
+        d3_pip = distance_3d(wrist, pip)
+        v1x, v1y, v1z = (pip.x - mcp.x) * FRAME_ASPECT, pip.y - mcp.y, pip.z - mcp.z
+        v2x, v2y, v2z = (tip.x - pip.x) * FRAME_ASPECT, tip.y - pip.y, tip.z - pip.z
+        l1 = math.sqrt(v1x * v1x + v1y * v1y + v1z * v1z)
+        l2 = math.sqrt(v2x * v2x + v2y * v2y + v2z * v2z)
+        cos3 = (v1x * v2x + v1y * v2y + v1z * v2z) / (l1 * l2) if l1 > 1e-5 and l2 > 1e-5 else 0.0
+        if d3_tip > d3_pip * 1.03 and cos3 > 0.30:
+            return True
+
+    d_wrist_tip = distance_2d(wrist, tip)
+    d_wrist_pip = distance_2d(wrist, pip)
+    d_wrist_mcp = distance_2d(wrist, mcp)
+
+    # Folded check (lenient enough for shorter Pinky/Ring fingers while rejecting curled fingers)
+    if d_wrist_tip <= d_wrist_pip * 1.02 or d_wrist_tip <= d_wrist_mcp * 1.12:
+        return False
+
+    v1x, v1y = (pip.x - mcp.x) * FRAME_ASPECT, pip.y - mcp.y
+    v2x, v2y = (tip.x - pip.x) * FRAME_ASPECT, tip.y - pip.y
+    len1 = math.hypot(v1x, v1y)
+    len2 = math.hypot(v2x, v2y)
 
     if len1 > 1e-5 and len2 > 1e-5:
-        cos_angle = (v1x * v2x + v1y * v2y + v1z * v2z) / (len1 * len2)
-        if cos_angle > 0.55:
-            return True
-        if cos_angle < 0.20:
+        cos_angle = (v1x * v2x + v1y * v2y) / (len1 * len2)
+        if cos_angle < 0.18:
             return False
 
-    wrist = landmarks[0]
-    return distance_3d(wrist, tip) > distance_3d(wrist, pip) * 1.12
+    return True
+
+
+def is_thumb_extended(landmarks: list[LandmarkPoint], hand_scale: float) -> bool:
+    """Return True when the thumb is extended outward/upward/downward away from the palm."""
+    return (
+        distance_2d(landmarks[4], landmarks[17]) > hand_scale * 0.90
+        and distance_2d(landmarks[4], landmarks[5]) > hand_scale * 0.50
+    )
 
 
 def is_closed_fist(landmarks: list[LandmarkPoint], hand_scale: float) -> bool:
@@ -282,8 +320,7 @@ def is_closed_fist(landmarks: list[LandmarkPoint], hand_scale: float) -> bool:
         and not is_finger_extended(landmarks, 20, 18)
     )
     index_folded = distance_2d(landmarks[0], landmarks[8]) < distance_2d(landmarks[0], landmarks[5]) * 1.15
-    thumb_tucked = distance_2d(landmarks[4], landmarks[9]) < hand_scale * 0.75
-    return fingers_curled and index_folded and thumb_tucked
+    return fingers_curled and index_folded and not is_thumb_extended(landmarks, hand_scale)
 
 
 def is_thumb_only_open(landmarks: list[LandmarkPoint], hand_scale: float) -> bool:
@@ -294,13 +331,12 @@ def is_thumb_only_open(landmarks: list[LandmarkPoint], hand_scale: float) -> boo
         and not is_finger_extended(landmarks, 16, 14)
         and not is_finger_extended(landmarks, 20, 18)
     )
-    thumb_extended = distance_2d(landmarks[4], landmarks[9]) > hand_scale * 1.15
-    return fingers_curled and thumb_extended
+    return fingers_curled and is_thumb_extended(landmarks, hand_scale)
 
 
 def is_reverse_thumb(landmarks: list[LandmarkPoint], hand_scale: float) -> bool:
     """Return True when thumb is pointing downward (thumbs down / reverse thumb)."""
-    return landmarks[4].y > landmarks[2].y + hand_scale * 0.30
+    return landmarks[4].y > landmarks[2].y + hand_scale * 0.25
 
 
 def get_hand_rotation_deg(landmarks: list[LandmarkPoint]) -> float:
@@ -308,6 +344,11 @@ def get_hand_rotation_deg(landmarks: list[LandmarkPoint]) -> float:
     dx = landmarks[9].x - landmarks[0].x
     dy = landmarks[0].y - landmarks[9].y
     return math.degrees(math.atan2(dx, max(1e-5, dy)))
+
+
+def _run_async(fn, *args, **kwargs) -> None:
+    """Run potentially slow OS/browser actions off the tracking thread so cursor never stalls."""
+    threading.Thread(target=fn, args=args, kwargs=kwargs, daemon=True).start()
 
 
 def send_volume_step(up: bool) -> None:
@@ -382,11 +423,41 @@ def get_active_window_class() -> str:
 
 
 DESKTOP_EXPLORER_CLASSES = ("Progman", "WorkerW", "CabinetWClass", "ExploreWClass")
+DESKTOP_VIEW_CLASSES = DESKTOP_EXPLORER_CLASSES + ("SHELLDLL_DefView",)
 
 
-def is_desktop_or_explorer() -> bool:
-    """Return True when the foreground window is the Windows Desktop or File Explorer."""
-    return get_active_window_class() in DESKTOP_EXPLORER_CLASSES
+def _get_window_class(hwnd) -> str:
+    if not hwnd:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(256)
+        ctypes.windll.user32.GetClassNameW(hwnd, buf, 256)
+        return buf.value
+    except Exception:
+        return ""
+
+
+def is_desktop_or_explorer(x: Optional[int] = None, y: Optional[int] = None) -> bool:
+    """Return True when the foreground window or the window under cursor is Desktop or Explorer."""
+    if get_active_window_class() in DESKTOP_EXPLORER_CLASSES:
+        return True
+    if x is not None and y is not None:
+        try:
+            u32 = ctypes.windll.user32
+            u32.WindowFromPoint.argtypes = [wintypes.POINT]
+            u32.WindowFromPoint.restype = wintypes.HWND
+            u32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+            u32.GetAncestor.restype = wintypes.HWND
+            hwnd = u32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+            if hwnd:
+                if _get_window_class(hwnd) in DESKTOP_VIEW_CLASSES:
+                    return True
+                root_hwnd = u32.GetAncestor(hwnd, 2)  # GA_ROOT
+                if _get_window_class(root_hwnd) in DESKTOP_EXPLORER_CLASSES:
+                    return True
+        except Exception:
+            pass
+    return False
 
 
 def _find_chrome_exe() -> Optional[str]:
@@ -513,8 +584,8 @@ def draw_overlay(
     if landmarks is not None:
         hand_scale = max(1e-4, distance_2d(landmarks[0], landmarks[9]))
         fingers_hud = [
-            ("T", distance_2d(landmarks[4], landmarks[9]) > hand_scale * 1.15),
-            ("I", is_finger_extended(landmarks, 8, 6)),
+            ("T", is_thumb_extended(landmarks, hand_scale)),
+            ("I", is_finger_extended(landmarks, 8, 6, allow_forward=True)),
             ("M", is_finger_extended(landmarks, 12, 10)),
             ("R", is_finger_extended(landmarks, 16, 14)),
             ("P", is_finger_extended(landmarks, 20, 18)),
@@ -579,20 +650,25 @@ class GestureController:
         self.paused = False
         self.basic_mode = BASIC_MODE_DEFAULT
         self.last_palm_x: Optional[float] = None
+        self.prev_palm_xy: Optional[tuple[float, float]] = None
 
         # Index + Thumb pinch state (single touch = right click, double touch = left click, hold = drag)
         self.pinching = False
+        self.pinch_frames = 0
         self.pinch_start_time = 0.0
         self.dragging = False
         self.pending_tap_time: Optional[float] = None
+        self.pending_tap_pos: Optional[tuple[float, float]] = None
 
-        # Middle + Thumb pinch state (double-click to open apps)
+        # Middle + Thumb, Copy (Ring), Paste (Pinky) with 2-frame debounce
         self.pinching_middle = False
+        self.middle_pinch_frames = 0
         self.last_open_app_time = 0.0
 
-        # Copy (Thumb + Ring) & Paste (Thumb + Pinky)
         self.pinching_ring = False
+        self.ring_pinch_frames = 0
         self.pinching_pinky = False
+        self.pinky_pinch_frames = 0
         self.last_copy_paste = 0.0
 
         # Air Draw mode
@@ -636,15 +712,15 @@ class GestureController:
         self.fist_start_time: Optional[float] = None
         self.fist_toggled = False
 
-        # Edge-triggered launcher state (key -> start_time, triggered, last_run)
+        # Edge-triggered launcher state (key -> start, triggered, last, seen)
         self.launcher_state: dict[str, dict] = {
-            "youtube": {"start": None, "triggered": False, "last": -LAUNCHER_COOLDOWN},
-            "movierulz": {"start": None, "triggered": False, "last": -LAUNCHER_COOLDOWN},
-            "whatsapp": {"start": None, "triggered": False, "last": -LAUNCHER_COOLDOWN},
-            "chrome": {"start": None, "triggered": False, "last": -LAUNCHER_COOLDOWN},
-            "desktop": {"start": None, "triggered": False, "last": -LAUNCHER_COOLDOWN},
-            "alttab": {"start": None, "triggered": False, "last": -LAUNCHER_COOLDOWN},
-            "snip": {"start": None, "triggered": False, "last": -LAUNCHER_COOLDOWN},
+            "youtube": {"start": None, "triggered": False, "last": -LAUNCHER_COOLDOWN, "seen": 0.0},
+            "movierulz": {"start": None, "triggered": False, "last": -LAUNCHER_COOLDOWN, "seen": 0.0},
+            "whatsapp": {"start": None, "triggered": False, "last": -LAUNCHER_COOLDOWN, "seen": 0.0},
+            "chrome": {"start": None, "triggered": False, "last": -LAUNCHER_COOLDOWN, "seen": 0.0},
+            "desktop": {"start": None, "triggered": False, "last": -LAUNCHER_COOLDOWN, "seen": 0.0},
+            "alttab": {"start": None, "triggered": False, "last": -LAUNCHER_COOLDOWN, "seen": 0.0},
+            "snip": {"start": None, "triggered": False, "last": -LAUNCHER_COOLDOWN, "seen": 0.0},
         }
 
         # Scroll reference & accumulator
@@ -660,12 +736,18 @@ class GestureController:
                 pass
             self.dragging = False
         self.pinching = False
+        self.pinch_frames = 0
         self.pinching_middle = False
+        self.middle_pinch_frames = 0
         self.pinching_ring = False
+        self.ring_pinch_frames = 0
         self.pinching_pinky = False
+        self.pinky_pinch_frames = 0
         self.pending_tap_time = None
+        self.pending_tap_pos = None
         self.prev_scroll_y = None
         self.prev_swipe_x = None
+        self.prev_palm_xy = None
         self.scroll_accum = 0.0
         self._reset_wave()
         self.rot_start_time = None
@@ -682,11 +764,14 @@ class GestureController:
         self.wave_reversals = 0
         self.wave_start_time = 0.0
 
-    def _reset_launchers(self, keep: Optional[str] = None) -> None:
+    def _reset_launchers(self, keep: Optional[str] = None, now: Optional[float] = None) -> None:
         for key, st in self.launcher_state.items():
-            if key != keep:
-                st["start"] = None
-                st["triggered"] = False
+            if key == keep:
+                continue
+            if now is not None and st["start"] is not None and (now - st["seen"]) <= LAUNCHER_GRACE_TIME:
+                continue
+            st["start"] = None
+            st["triggered"] = False
 
     def _step_launcher(
         self,
@@ -700,6 +785,7 @@ class GestureController:
         self.prev_scroll_y = None
         self.scroll_accum = 0.0
         st = self.launcher_state[key]
+        st["seen"] = now
         if st["start"] is None:
             st["start"] = now
         elif (
@@ -744,46 +830,48 @@ class GestureController:
             h1, h2 = hands[0], hands[1]
             s1 = max(1e-4, distance_2d(h1[0], h1[9]))
             s2 = max(1e-4, distance_2d(h2[0], h2[9]))
+            valid_two_hands = s1 >= 0.08 and s2 >= 0.08 and min(s1, s2) >= 0.55 * max(s1, s2)
 
-            # Two-hand Both Fists (hold 0.8s) -> Lock Screen
-            if is_closed_fist(h1, s1) and is_closed_fist(h2, s2):
-                self.release_drag_if_active()
-                self.prev_two_hand_dist = None
-                if self.both_fists_start is None:
-                    self.both_fists_start = now
-                elif not self.both_fists_locked and (now - self.both_fists_start) >= TWO_HAND_LOCK_HOLD:
-                    self.both_fists_locked = True
-                    lock_windows()
-                    return "2-Hand Lock Screen"
-                return "Both Fists (Hold to Lock)"
+            if valid_two_hands:
+                # Two-hand Both Fists (hold 0.85s) -> Lock Screen
+                if is_closed_fist(h1, s1) and is_closed_fist(h2, s2):
+                    self.release_drag_if_active()
+                    self.prev_two_hand_dist = None
+                    if self.both_fists_start is None:
+                        self.both_fists_start = now
+                    elif not self.both_fists_locked and (now - self.both_fists_start) >= TWO_HAND_LOCK_HOLD:
+                        self.both_fists_locked = True
+                        lock_windows()
+                        return "2-Hand Lock Screen"
+                    return "Both Fists (Hold to Lock)"
 
-            self.both_fists_start = None
-            self.both_fists_locked = False
+                self.both_fists_start = None
+                self.both_fists_locked = False
 
-            # Two-hand Open Palms -> Zoom In / Zoom Out
-            h1_open = all(is_finger_extended(h1, t, p) for t, p in ((8, 6), (12, 10), (16, 14), (20, 18)))
-            h2_open = all(is_finger_extended(h2, t, p) for t, p in ((8, 6), (12, 10), (16, 14), (20, 18)))
-            if h1_open and h2_open:
-                dist = distance_2d(h1[9], h2[9])
-                if self.prev_two_hand_dist is not None:
-                    delta = dist - self.prev_two_hand_dist
-                    if delta > TWO_HAND_ZOOM_STEP:
+                # Two-hand Open Palms -> Zoom In / Zoom Out
+                h1_open = all(is_finger_extended(h1, t, p) for t, p in ((8, 6), (12, 10), (16, 14), (20, 18)))
+                h2_open = all(is_finger_extended(h2, t, p) for t, p in ((8, 6), (12, 10), (16, 14), (20, 18)))
+                if h1_open and h2_open:
+                    dist = distance_2d(h1[9], h2[9])
+                    if self.prev_two_hand_dist is not None:
+                        delta = dist - self.prev_two_hand_dist
+                        if delta > TWO_HAND_ZOOM_STEP:
+                            self.prev_two_hand_dist = dist
+                            try:
+                                pyautogui.hotkey("ctrl", "=")
+                            except pyautogui.FailSafeException:
+                                pass
+                            return "2-Hand Zoom In"
+                        if delta < -TWO_HAND_ZOOM_STEP:
+                            self.prev_two_hand_dist = dist
+                            try:
+                                pyautogui.hotkey("ctrl", "-")
+                            except pyautogui.FailSafeException:
+                                pass
+                            return "2-Hand Zoom Out"
+                    else:
                         self.prev_two_hand_dist = dist
-                        try:
-                            pyautogui.hotkey("ctrl", "=")
-                        except pyautogui.FailSafeException:
-                            pass
-                        return "2-Hand Zoom In"
-                    if delta < -TWO_HAND_ZOOM_STEP:
-                        self.prev_two_hand_dist = dist
-                        try:
-                            pyautogui.hotkey("ctrl", "-")
-                        except pyautogui.FailSafeException:
-                            pass
-                        return "2-Hand Zoom Out"
-                else:
-                    self.prev_two_hand_dist = dist
-                return "2-Hand Zoom Ready"
+                    return "2-Hand Zoom Ready"
             self.prev_two_hand_dist = None
         else:
             self.both_fists_start = None
@@ -830,14 +918,13 @@ class GestureController:
         ring_tip = landmarks[16]
         pinky_tip = landmarks[20]
 
-        index_up = is_finger_extended(landmarks, 8, 6)
+        index_up = is_finger_extended(landmarks, 8, 6, allow_forward=True)
         middle_up = is_finger_extended(landmarks, 12, 10)
         ring_up = is_finger_extended(landmarks, 16, 14)
         pinky_up = is_finger_extended(landmarks, 20, 18)
 
         # 1b. Thumb + Pinky out (Shaka sign, hold 1.0s) -> Stop & Quit FingerTips (works even when paused)
-        thumb_wide = distance_2d(thumb_tip, landmarks[9]) > hand_scale * 1.25
-        if thumb_wide and pinky_up and not index_up and not middle_up and not ring_up:
+        if is_thumb_extended(landmarks, hand_scale) and pinky_up and not index_up and not middle_up and not ring_up:
             self.release_drag_if_active()
             if self.quit_start_time is None:
                 self.quit_start_time = now
@@ -875,24 +962,34 @@ class GestureController:
         ring_pinch_ratio = distance_2d(thumb_tip, ring_tip) / hand_scale
         pinky_pinch_ratio = distance_2d(thumb_tip, pinky_tip) / hand_scale
 
+        index_z_ok = abs(thumb_tip.z - index_tip.z) <= PINCH_MAX_Z_DIFF
+        middle_z_ok = abs(thumb_tip.z - middle_tip.z) <= PINCH_MAX_Z_DIFF
+        ring_z_ok = abs(thumb_tip.z - ring_tip.z) <= PINCH_MAX_Z_DIFF
+        pinky_z_ok = abs(thumb_tip.z - pinky_tip.z) <= PINCH_MAX_Z_DIFF
+
         # 2. Index + Thumb -> Single touch (Right Click), Double touch (Left Click / Open), Hold (Drag)
-        # Allow a naturally bent index finger reaching to pinch thumb, while still blocking curled-in fingers.
+        # Allow naturally bent index reaching to pinch, with 3D Z check + 2-frame debounce.
         index_out = index_up or (distance_2d(landmarks[0], index_tip) > distance_2d(landmarks[0], landmarks[5]) * 1.15)
         if not self.pinching:
-            if index_out and pinch_ratio < PINCH_THRESHOLD and pinch_ratio <= middle_pinch_ratio:
-                self.pinching = True
-                self.pinch_start_time = now
-                self.prev_scroll_y = None
-                self._reset_wave()
-                return "Touch..."
+            if index_out and index_z_ok and pinch_ratio < PINCH_THRESHOLD and pinch_ratio <= middle_pinch_ratio:
+                self.pinch_frames += 1
+                if self.pinch_frames >= PINCH_MIN_FRAMES:
+                    self.pinching = True
+                    self.pinch_frames = 0
+                    self.pinch_start_time = now
+                    self.prev_scroll_y = None
+                    self._reset_wave()
+                    return "Touch..."
+            else:
+                self.pinch_frames = 0
         else:
             held = now - self.pinch_start_time
-            if pinch_ratio > PINCH_RELEASE_THRESHOLD:
+            if pinch_ratio > PINCH_RELEASE_THRESHOLD or not index_z_ok:
                 self.pinching = False
                 if self.dragging:
                     try:
                         pyautogui.mouseUp(button="left")
-                    except pyautogui.FailSafeException:
+                    except Exception:
                         pass
                     self.dragging = False
                     self.pending_tap_time = None
@@ -901,25 +998,27 @@ class GestureController:
                 # Quick release: 2nd touch -> Left Click (or Double-Click on Desktop/Explorer to open apps/folders)
                 if self.pending_tap_time is not None and (now - self.pending_tap_time) <= DOUBLE_TAP_WINDOW:
                     self.pending_tap_time = None
+                    self.pending_tap_pos = None
                     if (now - self.last_click_time) >= CLICK_COOLDOWN:
                         try:
-                            if is_desktop_or_explorer():
-                                pyautogui.doubleClick(button="left")
+                            if is_desktop_or_explorer(int(self.cursor_x), int(self.cursor_y)):
+                                pyautogui.doubleClick(button="left", interval=0.04)
                                 self.last_click_time = now
                                 return "Open App / Folder (Double Touch)"
                             pyautogui.click(button="left")
-                        except pyautogui.FailSafeException:
+                        except Exception:
                             pass
                         self.last_click_time = now
                     return "Left Click (Double Touch)"
 
                 self.pending_tap_time = now
+                self.pending_tap_pos = (index_tip.x, index_tip.y)
                 return "Single Touch..."
             else:
                 if not self.dragging and held >= DRAG_HOLD_TIME:
                     try:
                         pyautogui.mouseDown(button="left")
-                    except pyautogui.FailSafeException:
+                    except Exception:
                         pass
                     self.dragging = True
                     self.pending_tap_time = None
@@ -932,104 +1031,124 @@ class GestureController:
                     return "Dragging"
                 return "Hold to Drag..."
 
-        # 3. Middle + Thumb touch -> Double-click (Open app / folder)
+        # 3. Middle + Thumb touch -> Double-click (2-frame debounce + 3D Z check)
+        middle_out = middle_up or (
+            distance_2d(landmarks[0], middle_tip) > distance_2d(landmarks[0], landmarks[9]) * 1.15
+        )
         if not self.pinching_middle:
             if (
                 not self.basic_mode
-                and index_up
-                and middle_up
+                and index_out
+                and middle_out
                 and not ring_up
                 and not pinky_up
+                and middle_z_ok
                 and middle_pinch_ratio < PINCH_THRESHOLD
                 and middle_pinch_ratio < pinch_ratio
             ):
-                self.pinching_middle = True
-                self.pending_tap_time = None
-                self.prev_scroll_y = None
-                self._reset_wave()
-                if (now - self.last_open_app_time) >= OPEN_APP_COOLDOWN:
-                    try:
-                        pyautogui.doubleClick(button="left")
-                    except pyautogui.FailSafeException:
-                        pass
-                    self.last_open_app_time = now
-                return "Open App (Double Click)"
+                self.middle_pinch_frames += 1
+                if self.middle_pinch_frames >= PINCH_MIN_FRAMES:
+                    self.pinching_middle = True
+                    self.middle_pinch_frames = 0
+                    self.pending_tap_time = None
+                    self.prev_scroll_y = None
+                    self._reset_wave()
+                    if (now - self.last_open_app_time) >= OPEN_APP_COOLDOWN:
+                        _run_async(pyautogui.doubleClick, button="left", interval=0.04)
+                        self.last_open_app_time = now
+                    return "Open App (Double Click)"
+            else:
+                self.middle_pinch_frames = 0
         else:
-            if middle_pinch_ratio > PINCH_RELEASE_THRESHOLD:
+            if middle_pinch_ratio > PINCH_RELEASE_THRESHOLD or not middle_z_ok:
                 self.pinching_middle = False
             else:
                 return "Open App (Double Click)"
 
-        # 3b. Thumb + Ring touch -> Copy (Ctrl+C)
+        # 3b. Thumb + Ring touch -> Copy (Ctrl+C) (2-frame debounce + 3D Z check)
         if not self.pinching_ring:
             if (
                 not self.basic_mode
                 and index_up
                 and middle_up
+                and ring_up
                 and not pinky_up
+                and ring_z_ok
                 and ring_pinch_ratio < PINCH_THRESHOLD
                 and ring_pinch_ratio < pinch_ratio
                 and ring_pinch_ratio < middle_pinch_ratio
             ):
-                self.pinching_ring = True
-                self.pending_tap_time = None
-                if (now - self.last_copy_paste) >= COPY_PASTE_COOLDOWN:
-                    try:
-                        pyautogui.hotkey("ctrl", "c")
-                    except pyautogui.FailSafeException:
-                        pass
-                    self.last_copy_paste = now
-                return "Copy (Ctrl+C)"
+                self.ring_pinch_frames += 1
+                if self.ring_pinch_frames >= PINCH_MIN_FRAMES:
+                    self.pinching_ring = True
+                    self.ring_pinch_frames = 0
+                    self.pending_tap_time = None
+                    if (now - self.last_copy_paste) >= COPY_PASTE_COOLDOWN:
+                        _run_async(pyautogui.hotkey, "ctrl", "c")
+                        self.last_copy_paste = now
+                    return "Copy (Ctrl+C)"
+            else:
+                self.ring_pinch_frames = 0
         else:
-            if ring_pinch_ratio > PINCH_RELEASE_THRESHOLD:
+            if ring_pinch_ratio > PINCH_RELEASE_THRESHOLD or not ring_z_ok:
                 self.pinching_ring = False
             else:
                 return "Copy (Ctrl+C)"
 
-        # 3c. Thumb + Pinky touch -> Paste (Ctrl+V)
+        # 3c. Thumb + Pinky touch -> Paste (Ctrl+V) (2-frame debounce + 3D Z check)
         if not self.pinching_pinky:
             if (
                 not self.basic_mode
                 and index_up
                 and middle_up
+                and pinky_up
+                and pinky_z_ok
                 and pinky_pinch_ratio < PINCH_THRESHOLD
                 and pinky_pinch_ratio < pinch_ratio
                 and pinky_pinch_ratio < middle_pinch_ratio
                 and pinky_pinch_ratio < ring_pinch_ratio
             ):
-                self.pinching_pinky = True
-                self.pending_tap_time = None
-                if (now - self.last_copy_paste) >= COPY_PASTE_COOLDOWN:
-                    try:
-                        pyautogui.hotkey("ctrl", "v")
-                    except pyautogui.FailSafeException:
-                        pass
-                    self.last_copy_paste = now
-                return "Paste (Ctrl+V)"
+                self.pinky_pinch_frames += 1
+                if self.pinky_pinch_frames >= PINCH_MIN_FRAMES:
+                    self.pinching_pinky = True
+                    self.pinky_pinch_frames = 0
+                    self.pending_tap_time = None
+                    if (now - self.last_copy_paste) >= COPY_PASTE_COOLDOWN:
+                        _run_async(pyautogui.hotkey, "ctrl", "v")
+                        self.last_copy_paste = now
+                    return "Paste (Ctrl+V)"
+            else:
+                self.pinky_pinch_frames = 0
         else:
-            if pinky_pinch_ratio > PINCH_RELEASE_THRESHOLD:
+            if pinky_pinch_ratio > PINCH_RELEASE_THRESHOLD or not pinky_z_ok:
                 self.pinching_pinky = False
             else:
                 return "Paste (Ctrl+V)"
 
-        # Fire delayed single-touch Right Click once double-tap window expires;
-        # keep cursor frozen while waiting so clicks never drift off target.
+        # Fire delayed single-touch Right Click once double-tap window expires.
+        # Do NOT freeze the cursor for the whole 0.55s window: resume cursor movement as soon
+        # as the user starts moving away from the tap spot!
         if self.pending_tap_time is not None:
             if (now - self.pending_tap_time) > DOUBLE_TAP_WINDOW:
                 self.pending_tap_time = None
+                self.pending_tap_pos = None
                 if (now - self.last_click_time) >= CLICK_COOLDOWN:
                     try:
                         pyautogui.click(button="right")
-                    except pyautogui.FailSafeException:
+                    except Exception:
                         pass
                     self.last_click_time = now
                 return "Right Click (Single Touch)"
-            return "Waiting 2nd touch..."
+            if (
+                self.pending_tap_pos is not None
+                and distance_2d(index_tip, LandmarkPoint(*self.pending_tap_pos)) <= hand_scale * 0.18
+            ):
+                return "Waiting 2nd touch..."
 
         # 4. "Tata" wave & Hand Rotation (all 4 fingers up)
         if index_up and middle_up and ring_up and pinky_up:
             palm_x = landmarks[9].x
-            palm_moving = self.last_palm_x is not None and abs(palm_x - self.last_palm_x) > 0.035
+            palm_moving = self.last_palm_x is not None and abs(palm_x - self.last_palm_x) > 0.015
             self.last_palm_x = palm_x
 
             if self.wave_anchor_x is None or (now - self.wave_start_time) > TATA_WAVE_WINDOW:
@@ -1077,23 +1196,31 @@ class GestureController:
             self.rot_dir = 0
             self.last_palm_x = None
 
-        # 5. Finger-only launchers & Windows shortcuts
-        if not self.basic_mode:
+        # Track palm velocity so fast hand sweeps never accidentally fire launchers/shortcuts
+        cur_palm_xy = (landmarks[9].x, landmarks[9].y)
+        palm_steady = True
+        if self.prev_palm_xy is not None:
+            palm_delta = math.hypot(cur_palm_xy[0] - self.prev_palm_xy[0], cur_palm_xy[1] - self.prev_palm_xy[1])
+            palm_steady = palm_delta < 0.045
+        self.prev_palm_xy = cur_palm_xy
+
+        # 5. Finger-only launchers & Windows shortcuts (grace period prevents 1-frame flicker resets)
+        if not self.basic_mode and palm_steady:
             if pinky_up and not index_up and not middle_up and not ring_up:
-                return self._step_launcher("youtube", lambda: open_in_chrome(YOUTUBE_URL), "Opening YouTube in Chrome", "YouTube", now)
+                return self._step_launcher("youtube", lambda: _run_async(open_in_chrome, YOUTUBE_URL), "Opening YouTube in Chrome", "YouTube", now)
 
             if is_thumb_only_open(landmarks, hand_scale):
                 if is_reverse_thumb(landmarks, hand_scale):
-                    return self._step_launcher("whatsapp", open_whatsapp, "Opening WhatsApp", "WhatsApp", now)
-                return self._step_launcher("movierulz", lambda: open_in_chrome(MOVIERULZ_URL), "Opening Movierulz in Chrome", "Movierulz", now)
+                    return self._step_launcher("whatsapp", lambda: _run_async(open_whatsapp), "Opening WhatsApp", "WhatsApp", now)
+                return self._step_launcher("movierulz", lambda: _run_async(open_in_chrome, MOVIERULZ_URL), "Opening Movierulz in Chrome", "Movierulz", now)
 
             if middle_up and not index_up and not ring_up and not pinky_up:
-                return self._step_launcher("chrome", lambda: open_in_chrome(None), "Opening Chrome", "Chrome", now)
+                return self._step_launcher("chrome", lambda: _run_async(open_in_chrome, None), "Opening Chrome", "Chrome", now)
 
             if index_up and middle_up and ring_up and not pinky_up:
                 return self._step_launcher(
                     "desktop",
-                    lambda: pyautogui.hotkey("win", "d"),
+                    lambda: _run_async(pyautogui.hotkey, "win", "d"),
                     "Show Desktop (Win+D)",
                     "Desktop",
                     now,
@@ -1102,7 +1229,7 @@ class GestureController:
             if index_up and pinky_up and not middle_up and not ring_up:
                 return self._step_launcher(
                     "alttab",
-                    lambda: pyautogui.hotkey("alt", "tab"),
+                    lambda: _run_async(pyautogui.hotkey, "alt", "tab"),
                     "Switch Window (Alt+Tab)",
                     "Alt+Tab",
                     now,
@@ -1111,15 +1238,15 @@ class GestureController:
             if middle_up and ring_up and pinky_up and not index_up:
                 return self._step_launcher(
                     "snip",
-                    lambda: pyautogui.hotkey("win", "shift", "s"),
+                    lambda: _run_async(pyautogui.hotkey, "win", "shift", "s"),
                     "Screenshot (Win+Shift+S)",
                     "Screenshot",
                     now,
                 )
 
-        self._reset_launchers()
+        self._reset_launchers(now=now)
 
-        # 6. Two fingers up (Index + Middle, Ring & Pinky down) -> Scroll up / down (or fast swipe Back/Forward)
+        # 6. Two fingers up (Index + Middle, Ring & Pinky down) -> Scroll up / down (or flat wide flick Back/Forward)
         if index_up and middle_up and not ring_up and not pinky_up:
             mid_x = (index_tip.x + middle_tip.x) * 0.5
             mid_y = (index_tip.y + middle_tip.y) * 0.5
@@ -1129,22 +1256,16 @@ class GestureController:
                 if (
                     not self.basic_mode
                     and abs(dx) >= SWIPE_X_THRESHOLD
-                    and abs(dx) > abs(dy) * 3.0
+                    and abs(dy) < 0.015
                     and (now - self.last_swipe_time) >= SWIPE_COOLDOWN
                 ):
                     self.last_swipe_time = now
                     self.prev_swipe_x = mid_x
                     self.prev_scroll_y = mid_y
                     if dx < 0:
-                        try:
-                            pyautogui.hotkey("alt", "left")
-                        except pyautogui.FailSafeException:
-                            pass
+                        _run_async(pyautogui.hotkey, "alt", "left")
                         return "Swipe Left (Back)"
-                    try:
-                        pyautogui.hotkey("alt", "right")
-                    except pyautogui.FailSafeException:
-                        pass
+                    _run_async(pyautogui.hotkey, "alt", "right")
                     return "Swipe Right (Forward)"
                 self.scroll_accum += -dy * SCROLL_SENSITIVITY
                 if abs(self.scroll_accum) >= SCROLL_STEP_MIN:
@@ -1152,7 +1273,7 @@ class GestureController:
                     self.scroll_accum -= scroll_amount
                     try:
                         pyautogui.scroll(scroll_amount)
-                    except pyautogui.FailSafeException:
+                    except Exception:
                         pass
             self.prev_swipe_x = mid_x
             self.prev_scroll_y = mid_y
@@ -1162,9 +1283,10 @@ class GestureController:
         self.prev_scroll_y = None
         self.scroll_accum = 0.0
 
-        # 7. Pointing (Index up, Middle down) -> Move cursor smoothly without pre-pinch freezes
-        is_pointing = index_up and not middle_up if self.basic_mode else (index_up and not middle_up and not ring_up and not pinky_up)
-        if is_pointing:
+        # 7. Pointing (Index up, Middle & Pinky down) -> Move cursor smoothly.
+        # Keep cursor moving even if Ring drifts up while pointing; only run I+R custom gesture
+        # when user intentionally freezes in place after moving.
+        if index_up and not middle_up and not pinky_up:
             self.custom_hold_sig = None
             self.custom_triggered = False
             index_pip = landmarks[6]
@@ -1173,9 +1295,9 @@ class GestureController:
             self._move_cursor_smooth(aim_x, aim_y, now)
             return "Move Cursor"
 
-        # 8. Custom Gestures from custom_gestures.json
-        if not self.basic_mode:
-            thumb_ext = distance_2d(landmarks[4], landmarks[9]) > hand_scale * 1.15
+        # 8. Custom Gestures from custom_gestures.json (require steady hand)
+        if not self.basic_mode and palm_steady:
+            thumb_ext = is_thumb_extended(landmarks, hand_scale)
             sig = finger_signature(thumb_ext, index_up, middle_up, ring_up, pinky_up)
             if sig and sig in self.custom_gestures:
                 if self.custom_hold_sig != sig:
@@ -1184,7 +1306,7 @@ class GestureController:
                     self.custom_triggered = False
                 elif not self.custom_triggered and (now - self.custom_hold_start) >= LAUNCHER_HOLD_TIME:
                     self.custom_triggered = True
-                    return execute_custom_action(self.custom_gestures[sig], open_in_chrome)
+                    return execute_custom_action(self.custom_gestures[sig], lambda u=None: _run_async(open_in_chrome, u))
                 return f"Custom ({sig})..."
 
         self.custom_hold_sig = None
@@ -1237,6 +1359,11 @@ def _acquire_single_instance_mutex():
 
 
 def main() -> None:
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
     mutex = _acquire_single_instance_mutex()
     if mutex is None:
         _show_message(
@@ -1373,6 +1500,9 @@ def main() -> None:
     def tracking_loop() -> None:
         cap = None
         tracker = None
+        grabber_lock = threading.Lock()
+        latest = {"frame": None, "id": 0}
+
         try:
             cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
             if not cap.isOpened():
@@ -1385,24 +1515,47 @@ def main() -> None:
 
             cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
             cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+            cap.set(cv2.CAP_PROP_FPS, 30)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
+            def frame_grabber() -> None:
+                while not stop_event.is_set():
+                    ok, raw = cap.read()
+                    if ok and raw is not None:
+                        with grabber_lock:
+                            latest["frame"] = raw
+                            latest["id"] += 1
+                    else:
+                        time.sleep(0.005)
+
+            grabber_thread = threading.Thread(target=frame_grabber, daemon=True)
+            grabber_thread.start()
 
             tracker = HandTracker(MIN_DETECTION_CONFIDENCE, MIN_TRACKING_CONFIDENCE)
 
             prev_time = time.monotonic()
             fps = 0.0
             last_hud_push = 0.0
+            last_frame_id = 0
 
             while not stop_event.is_set():
-                ok, frame = cap.read()
-                if not ok:
-                    time.sleep(0.01)
+                with grabber_lock:
+                    fid = latest["id"]
+                    frame = latest["frame"]
+
+                if frame is None or fid == last_frame_id:
+                    time.sleep(0.002)
                     continue
+                last_frame_id = fid
 
                 if MIRROR_CAMERA:
                     frame = cv2.flip(frame, 1)
+                else:
+                    frame = frame.copy()
 
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                if rgb[::8, ::8].mean() < 85:
+                    rgb = cv2.convertScaleAbs(rgb, alpha=1.25, beta=18)
                 hands = tracker.detect_all(rgb)
 
                 now = time.monotonic()
@@ -1441,7 +1594,12 @@ def main() -> None:
             overlay.post("quit")
             _show_message("FingerTips Error", f"FingerTips could not start:\n\n{exc}", error=True)
         finally:
+            stop_event.set()
             controller.release_drag_if_active()
+            try:
+                grabber_thread.join(timeout=0.5)
+            except Exception:
+                pass
             if tracker is not None:
                 tracker.close()
             if cap is not None:

@@ -141,6 +141,7 @@ class OverlayManager:
         _apply_win_ex_style(self.draw_win, WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)
         self.draw_win.withdraw()
         self._last_draw_pt: Optional[tuple[int, int]] = None
+        self._last_status: tuple[str, bool, bool] = ("", False, True)
 
         self.root.after(16, self._poll)
 
@@ -214,12 +215,18 @@ class OverlayManager:
                 kind = msg[0]
                 if kind == "status":
                     _, text, paused, visible = msg
-                    color = "#f59e0b" if paused else "#34d399"
-                    self.indicator_label.configure(text=text, fg=color)
-                    if visible:
-                        self.indicator_win.deiconify()
-                    else:
-                        self.indicator_win.withdraw()
+                    state_tuple = (text, paused, visible)
+                    if state_tuple != self._last_status:
+                        prev_text, prev_paused, prev_vis = self._last_status
+                        self._last_status = state_tuple
+                        if text != prev_text or paused != prev_paused:
+                            color = "#f59e0b" if paused else "#34d399"
+                            self.indicator_label.configure(text=text, fg=color)
+                        if visible != prev_vis:
+                            if visible:
+                                self.indicator_win.deiconify()
+                            else:
+                                self.indicator_win.withdraw()
                 elif kind == "vbuttons":
                     if msg[1]:
                         self.vbuttons_win.deiconify()
