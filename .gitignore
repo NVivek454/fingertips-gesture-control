@@ -1,0 +1,33 @@
+# Python virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables & secrets (keep .env.example tracked)
+.env
+.env.*
+!.env.example
+
+# Python cache & bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# PyInstaller build artifacts & binaries
+build/
+dist/
+
+# Downloaded MediaPipe model weights (auto-fetched on first run)
+models/
+
+# Local Windows shortcuts & runtime logs
+*.lnk
+*.log
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+

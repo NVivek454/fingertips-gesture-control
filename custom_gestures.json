@@ -1,0 +1,19 @@
+{
+  "I+R": {
+    "label": "Custom: New Tab (Ctrl+T)",
+    "action": "hotkey",
+    "value": [
+      "ctrl",
+      "t"
+    ]
+  },
+  "T+I+P": {
+    "label": "Custom: Task Manager",
+    "action": "hotkey",
+    "value": [
+      "ctrl",
+      "shift",
+      "escape"
+    ]
+  }
+}
